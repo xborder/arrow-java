@@ -49,6 +49,8 @@ import org.apache.arrow.driver.jdbc.utils.ArrowFlightConnectionConfigImpl.ArrowF
 import org.apache.arrow.driver.jdbc.utils.MockFlightSqlProducer;
 import org.apache.arrow.flight.FlightMethod;
 import org.apache.arrow.flight.FlightProducer.ServerStreamListener;
+import org.apache.arrow.flight.FlightServer;
+import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.NoOpSessionOptionValueVisitor;
 import org.apache.arrow.flight.SessionOptionValue;
 import org.apache.arrow.flight.sql.FlightSqlProducer.Schemas;
@@ -650,8 +652,9 @@ public class ConnectionTest {
     }
   }
 
+  /** The test server sends a cookie, so the driver closes the session it may hold. */
   @Test
-  public void testCloseWithoutCatalogClosesSession() throws Exception {
+  public void testCloseWithSessionCookieClosesSession() throws Exception {
     final Properties properties = new Properties();
     properties.put(ArrowFlightConnectionProperty.USER.camelName(), userTest);
     properties.put(ArrowFlightConnectionProperty.PASSWORD.camelName(), passTest);
@@ -669,6 +672,30 @@ public class ConnectionTest {
     }
 
     assertEquals(closeSessionCountBefore + 1, PRODUCER.getCloseSessionCount());
+  }
+
+  @Test
+  public void testCloseOnlyClosesSessionAfterSessionOptionsAreSet() throws Exception {
+    final MockFlightSqlProducer producer = new MockFlightSqlProducer();
+    // Without the test extension's middleware, the server sends no cookie.
+    try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        FlightServer server =
+            FlightServer.builder(allocator, Location.forGrpcInsecure("localhost", 0), producer)
+                .build()
+                .start()) {
+      final String url =
+          format("jdbc:arrow-flight-sql://localhost:%d/?useEncryption=false", server.getPort());
+
+      try (Connection connection = DriverManager.getConnection(url)) {
+        connection.getMetaData();
+      }
+      assertEquals(0, producer.getCloseSessionCount());
+
+      try (Connection connection = DriverManager.getConnection(url)) {
+        connection.setCatalog("new_catalog");
+      }
+      assertEquals(1, producer.getCloseSessionCount());
+    }
   }
 
   @Test

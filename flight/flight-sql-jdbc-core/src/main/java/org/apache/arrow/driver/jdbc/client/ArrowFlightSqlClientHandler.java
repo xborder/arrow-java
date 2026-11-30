@@ -28,7 +28,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -88,15 +87,6 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
   @VisibleForTesting
   static final CallOption CLOSE_SESSION_TIMEOUT = CallOptions.timeout(5, TimeUnit.SECONDS);
 
-  // No session to close: CloseSession is unsupported or unknown, none was created, or the
-  // client is not (or no longer) authenticated.
-  private static final Set<FlightStatusCode> NO_SESSION_STATUS_CODES =
-      EnumSet.of(
-          FlightStatusCode.UNIMPLEMENTED,
-          FlightStatusCode.INVALID_ARGUMENT,
-          FlightStatusCode.NOT_FOUND,
-          FlightStatusCode.UNAUTHENTICATED);
-
   private final String cacheKey;
   private final FlightSqlClient sqlClient;
   private final Set<CallOption> options = new HashSet<>();
@@ -104,6 +94,7 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
   private final boolean followEndpointLocations;
   private final Optional<String> catalog;
   private final @Nullable FlightClientCache flightClientCache;
+  private final ServerSessionTracker sessionTracker;
 
   ArrowFlightSqlClientHandler(
       final String cacheKey,
@@ -111,7 +102,8 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
       final Builder builder,
       final Collection<CallOption> credentialOptions,
       final Optional<String> catalog,
-      final @Nullable FlightClientCache flightClientCache) {
+      final @Nullable FlightClientCache flightClientCache,
+      final ServerSessionTracker sessionTracker) {
     this.options.addAll(builder.options);
     this.options.addAll(credentialOptions);
     this.cacheKey = Preconditions.checkNotNull(cacheKey);
@@ -120,6 +112,7 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
     this.followEndpointLocations = builder.followEndpointLocations;
     this.catalog = catalog;
     this.flightClientCache = flightClientCache;
+    this.sessionTracker = Preconditions.checkNotNull(sessionTracker);
   }
 
   /**
@@ -136,10 +129,17 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
       final Builder builder,
       final Collection<CallOption> options,
       final Optional<String> catalog,
-      final @Nullable FlightClientCache flightClientCache) {
+      final @Nullable FlightClientCache flightClientCache,
+      final ServerSessionTracker sessionTracker) {
     final ArrowFlightSqlClientHandler handler =
         new ArrowFlightSqlClientHandler(
-            cacheKey, new FlightSqlClient(client), builder, options, catalog, flightClientCache);
+            cacheKey,
+            new FlightSqlClient(client),
+            builder,
+            options,
+            catalog,
+            flightClientCache,
+            sessionTracker);
     handler.setSetCatalogInSessionIfPresent();
     return handler;
   }
@@ -350,8 +350,13 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
     }
   }
 
-  private void closeSession() throws SQLException {
-    if (!builder.ownsSession) {
+  /**
+   * Closes the server session, if the server may hold one. This is best effort: a server that does
+   * not support sessions may reject the call, and a session that is not closed expires on the
+   * server, so a failure is logged and does not fail {@link #close()}.
+   */
+  private void closeSession() {
+    if (!builder.ownsSession || !sessionTracker.mayHaveSession()) {
       return;
     }
     final CallOption[] baseOptions = getOptions();
@@ -360,11 +365,10 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
     try {
       sqlClient.closeSession(new CloseSessionRequest(), closeSessionOptions);
     } catch (FlightRuntimeException fre) {
-      if (catalog.isEmpty() && NO_SESSION_STATUS_CODES.contains(fre.status().code())) {
-        logSuppressedCloseException(fre, "closing Flight SQL session");
+      if (sessionTracker.isSessionOptionsSet() && !isBenignCloseException(fre)) {
+        LOGGER.warn("Failed to close Flight SQL session", fre);
       } else {
-        handleBenignCloseException(
-            fre, "Failed to close Flight SQL session.", "closing Flight SQL session");
+        logSuppressedCloseException(fre, "closing Flight SQL session");
       }
     }
   }
@@ -510,6 +514,8 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
             ImmutableMap.of(CATALOG, SessionOptionValueFactory.makeSessionOptionValue(catalog)));
     try {
       final SetSessionOptionsResult result = sqlClient.setSessionOptions(request, getOptions());
+      // Even when it rejects an option, the server may have started a session for the request.
+      sessionTracker.onSessionOptionsSet();
       if (result.hasErrors()) {
         final Map<String, SetSessionOptionsResult.Error> errors = result.getErrors();
         for (final Map.Entry<String, SetSessionOptionsResult.Error> error : errors.entrySet()) {
@@ -1272,6 +1278,8 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
         }
 
         buildTimeMiddlewareFactories.add(new ClientCookieMiddleware.Factory());
+        final ServerSessionTracker sessionTracker = new ServerSessionTracker();
+        buildTimeMiddlewareFactories.add(sessionTracker);
         buildTimeMiddlewareFactories.forEach(clientBuilder::intercept);
         if (useEncryption) {
           clientBuilder.useTls();
@@ -1349,7 +1357,13 @@ public final class ArrowFlightSqlClientHandler implements AutoCloseable {
                   options.toArray(new CallOption[0])));
         }
         return ArrowFlightSqlClientHandler.createNewHandler(
-            getCacheKey(), client, this, credentialOptions, catalog, flightClientCache);
+            getCacheKey(),
+            client,
+            this,
+            credentialOptions,
+            catalog,
+            flightClientCache,
+            sessionTracker);
 
       } catch (final IllegalArgumentException
           | GeneralSecurityException

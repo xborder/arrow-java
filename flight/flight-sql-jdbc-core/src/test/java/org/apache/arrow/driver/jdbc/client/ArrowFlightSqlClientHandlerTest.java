@@ -35,19 +35,24 @@ import java.net.URI;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import org.apache.arrow.flight.CallHeaders;
+import org.apache.arrow.flight.CallInfo;
 import org.apache.arrow.flight.CallOption;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
+import org.apache.arrow.flight.FlightCallHeaders;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightMethod;
 import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.SetSessionOptionsRequest;
+import org.apache.arrow.flight.SetSessionOptionsResult;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.sql.FlightSqlClient;
 import org.apache.arrow.memory.BufferAllocator;
@@ -56,6 +61,7 @@ import org.apache.arrow.util.AutoCloseables;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -278,8 +284,21 @@ public class ArrowFlightSqlClientHandlerTest {
 
   private static ArrowFlightSqlClientHandler handler(
       final FlightSqlClient sqlClient, final ArrowFlightSqlClientHandler.Builder builder) {
+    return handler(sqlClient, builder, new ServerSessionTracker());
+  }
+
+  private static ArrowFlightSqlClientHandler handler(
+      final FlightSqlClient sqlClient,
+      final ArrowFlightSqlClientHandler.Builder builder,
+      final ServerSessionTracker sessionTracker) {
     return new ArrowFlightSqlClientHandler(
-        "cacheKey", sqlClient, builder, new ArrayList<>(), Optional.empty(), null);
+        "cacheKey", sqlClient, builder, new ArrayList<>(), Optional.empty(), null, sessionTracker);
+  }
+
+  private static ServerSessionTracker trackerWithSessionOptions() {
+    final ServerSessionTracker sessionTracker = new ServerSessionTracker();
+    sessionTracker.onSessionOptionsSet();
+    return sessionTracker;
   }
 
   private static FlightInfo flightInfoWithLocations(final Location... locations) {
@@ -293,27 +312,12 @@ public class ArrowFlightSqlClientHandlerTest {
 
   @ParameterizedTest
   @MethodSource
-  public void testCloseHandlesFlightRuntimeException(
-      boolean throwFromCloseSession, CallStatus callStatus, boolean shouldSuppress)
+  public void testCloseHandlesFlightRuntimeException(CallStatus callStatus, boolean shouldSuppress)
       throws Exception {
     FlightSqlClient sqlClient = mock(FlightSqlClient.class);
-    String cacheKey = "cacheKey";
-    Optional<String> catalog =
-        throwFromCloseSession ? Optional.of("test_catalog") : Optional.empty();
-    final Collection<CallOption> credentialOptions = new ArrayList<>();
-    ArrowFlightSqlClientHandler.Builder builder = new ArrowFlightSqlClientHandler.Builder();
-
-    if (throwFromCloseSession) {
-      doThrow(callStatus.toRuntimeException())
-          .when(sqlClient)
-          .closeSession(any(CloseSessionRequest.class), any(CallOption[].class));
-    } else {
-      doThrow(callStatus.toRuntimeException()).when(sqlClient).close();
-    }
-
+    doThrow(callStatus.toRuntimeException()).when(sqlClient).close();
     ArrowFlightSqlClientHandler sqlClientHandler =
-        new ArrowFlightSqlClientHandler(
-            cacheKey, sqlClient, builder, credentialOptions, catalog, null);
+        handler(sqlClient, new ArrowFlightSqlClientHandler.Builder(), trackerWithSessionOptions());
 
     if (shouldSuppress) {
       assertDoesNotThrow(sqlClientHandler::close);
@@ -323,77 +327,102 @@ public class ArrowFlightSqlClientHandlerTest {
     verify(sqlClient).close();
   }
 
+  private static Object[] testCloseHandlesFlightRuntimeException() {
+    return new Object[] {
+      new Object[] {
+        new CallStatus(FlightStatusCode.INTERNAL, null, "Connection closed after GOAWAY", null),
+        true
+      },
+      new Object[] {
+        new CallStatus(FlightStatusCode.INTERNAL, null, "Not a benign internal error", null), false
+      },
+      new Object[] {new CallStatus(FlightStatusCode.UNAVAILABLE, null, null, null), true},
+      new Object[] {new CallStatus(FlightStatusCode.UNKNOWN, null, null, null), false},
+    };
+  }
+
   @ParameterizedTest
-  @MethodSource
-  public void testCloseSessionWithoutCatalog(FlightStatusCode code, boolean shouldSuppress)
-      throws Exception {
+  @EnumSource(
+      value = FlightStatusCode.class,
+      names = {"OK"},
+      mode = EnumSource.Mode.EXCLUDE)
+  public void testCloseSessionFailureDoesNotFailClose(FlightStatusCode code) throws Exception {
     FlightSqlClient sqlClient = mock(FlightSqlClient.class);
     doThrow(new CallStatus(code, null, null, null).toRuntimeException())
         .when(sqlClient)
         .closeSession(any(CloseSessionRequest.class), any(CallOption[].class));
     ArrowFlightSqlClientHandler sqlClientHandler =
-        new ArrowFlightSqlClientHandler(
-            "cacheKey",
-            sqlClient,
-            new ArrowFlightSqlClientHandler.Builder(),
-            new ArrayList<>(),
-            Optional.empty(),
-            null);
+        handler(sqlClient, new ArrowFlightSqlClientHandler.Builder(), trackerWithSessionOptions());
 
-    if (shouldSuppress) {
-      assertDoesNotThrow(sqlClientHandler::close);
-    } else {
-      assertThrows(SQLException.class, sqlClientHandler::close);
-    }
+    assertDoesNotThrow(sqlClientHandler::close);
     verify(sqlClient)
         .closeSession(
             any(CloseSessionRequest.class), eq(ArrowFlightSqlClientHandler.CLOSE_SESSION_TIMEOUT));
     verify(sqlClient).close();
   }
 
-  private static Object[] testCloseSessionWithoutCatalog() {
-    return new Object[] {
-      new Object[] {FlightStatusCode.UNIMPLEMENTED, true},
-      new Object[] {FlightStatusCode.INVALID_ARGUMENT, true},
-      new Object[] {FlightStatusCode.NOT_FOUND, true},
-      new Object[] {FlightStatusCode.UNAVAILABLE, true},
-      new Object[] {FlightStatusCode.UNAUTHENTICATED, true},
-      new Object[] {FlightStatusCode.UNKNOWN, false},
-      new Object[] {FlightStatusCode.TIMED_OUT, false},
-    };
+  @Test
+  public void testCloseWithoutSessionDoesNotCloseSession() throws Exception {
+    FlightSqlClient sqlClient = mock(FlightSqlClient.class);
+    ArrowFlightSqlClientHandler sqlClientHandler =
+        handler(sqlClient, new ArrowFlightSqlClientHandler.Builder());
+
+    sqlClientHandler.close();
+
+    verify(sqlClient, never())
+        .closeSession(any(CloseSessionRequest.class), any(CallOption[].class));
+    verify(sqlClient).close();
   }
 
-  private static Object[] testCloseHandlesFlightRuntimeException() {
-    CallStatus benignInternalError =
-        new CallStatus(FlightStatusCode.INTERNAL, null, "Connection closed after GOAWAY", null);
-    CallStatus notBenignInternalError =
-        new CallStatus(FlightStatusCode.INTERNAL, null, "Not a benign internal error", null);
-    CallStatus unavailableError = new CallStatus(FlightStatusCode.UNAVAILABLE, null, null, null);
-    CallStatus unknownError = new CallStatus(FlightStatusCode.UNKNOWN, null, null, null);
-    return new Object[] {
-      new Object[] {true, benignInternalError, true},
-      new Object[] {false, benignInternalError, true},
-      new Object[] {true, notBenignInternalError, false},
-      new Object[] {false, notBenignInternalError, false},
-      new Object[] {true, unavailableError, true},
-      new Object[] {false, unavailableError, true},
-      new Object[] {true, unknownError, false},
-      new Object[] {false, unknownError, false},
-      new Object[] {true, CallStatus.CANCELLED, false},
-    };
+  @Test
+  public void testCloseAfterSetCatalogClosesSession() throws Exception {
+    FlightSqlClient sqlClient = mock(FlightSqlClient.class);
+    when(sqlClient.setSessionOptions(any(SetSessionOptionsRequest.class), any(CallOption[].class)))
+        .thenReturn(new SetSessionOptionsResult(Collections.emptyMap()));
+    ArrowFlightSqlClientHandler sqlClientHandler =
+        handler(sqlClient, new ArrowFlightSqlClientHandler.Builder());
+
+    sqlClientHandler.setCatalog("test_catalog");
+    sqlClientHandler.close();
+
+    verify(sqlClient).closeSession(any(CloseSessionRequest.class), any(CallOption[].class));
+    verify(sqlClient).close();
+  }
+
+  @Test
+  public void testCloseAfterSessionCookieClosesSession() throws Exception {
+    FlightSqlClient sqlClient = mock(FlightSqlClient.class);
+    ServerSessionTracker sessionTracker = new ServerSessionTracker();
+    CallHeaders headers = new FlightCallHeaders();
+    headers.insert("Set-Cookie", "session=1");
+    sessionTracker.onCallStarted(new CallInfo(FlightMethod.HANDSHAKE)).onHeadersReceived(headers);
+    ArrowFlightSqlClientHandler sqlClientHandler =
+        handler(sqlClient, new ArrowFlightSqlClientHandler.Builder(), sessionTracker);
+
+    sqlClientHandler.close();
+
+    verify(sqlClient).closeSession(any(CloseSessionRequest.class), any(CallOption[].class));
+    verify(sqlClient).close();
+  }
+
+  @Test
+  public void testHeadersWithoutCookieDoNotStartSession() {
+    ServerSessionTracker sessionTracker = new ServerSessionTracker();
+    CallHeaders headers = new FlightCallHeaders();
+    headers.insert("x-other", "value");
+    sessionTracker.onCallStarted(new CallInfo(FlightMethod.HANDSHAKE)).onHeadersReceived(headers);
+
+    assertFalse(sessionTracker.mayHaveSession());
   }
 
   @Test
   public void testCloseFromBuilderCopyDoesNotCloseSession() throws Exception {
     FlightSqlClient sqlClient = mock(FlightSqlClient.class);
     ArrowFlightSqlClientHandler sqlClientHandler =
-        new ArrowFlightSqlClientHandler(
-            "cacheKey",
+        handler(
             sqlClient,
             new ArrowFlightSqlClientHandler.Builder(new ArrowFlightSqlClientHandler.Builder()),
-            new ArrayList<>(),
-            Optional.of("test_catalog"),
-            null);
+            trackerWithSessionOptions());
 
     sqlClientHandler.close();
 
