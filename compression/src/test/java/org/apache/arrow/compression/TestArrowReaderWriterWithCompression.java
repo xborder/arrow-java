@@ -24,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -32,8 +33,11 @@ import java.util.Optional;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.GenerateSampleData;
+import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorLoader;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.compression.NoCompressionCodec;
 import org.apache.arrow.vector.dictionary.Dictionary;
@@ -42,7 +46,11 @@ import org.apache.arrow.vector.ipc.ArrowFileReader;
 import org.apache.arrow.vector.ipc.ArrowFileWriter;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.ipc.ReadChannel;
+import org.apache.arrow.vector.ipc.WriteChannel;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.ipc.message.IpcOption;
+import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -52,6 +60,9 @@ import org.apache.arrow.vector.util.ByteArrayReadableSeekableByteChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class TestArrowReaderWriterWithCompression {
 
@@ -82,7 +93,8 @@ public class TestArrowReaderWriterWithCompression {
   }
 
   private void createAndWriteArrowFile(
-      DictionaryProvider provider, CompressionUtil.CodecType codecType) throws IOException {
+      DictionaryProvider provider, CompressionUtil.CodecType codecType, boolean useIpcOption)
+      throws IOException {
     List<Field> fields = new ArrayList<>();
     fields.add(new Field("col", FieldType.notNullable(new ArrowType.Utf8()), new ArrayList<>()));
     root = VectorSchemaRoot.create(new Schema(fields), allocator);
@@ -91,16 +103,20 @@ public class TestArrowReaderWriterWithCompression {
     GenerateSampleData.generateTestData(root.getVector(0), rowCount);
     root.setRowCount(rowCount);
 
-    try (final ArrowFileWriter writer =
-        new ArrowFileWriter(
-            root,
-            provider,
-            Channels.newChannel(out),
-            new HashMap<>(),
-            IpcOption.DEFAULT,
-            CommonsCompressionFactory.INSTANCE,
-            codecType,
-            Optional.of(7))) {
+    WritableByteChannel channel = Channels.newChannel(out);
+    try (ArrowFileWriter writer =
+        useIpcOption
+            ? new ArrowFileWriter(
+                root, provider, channel, IpcOption.DEFAULT.withCompression(codecType))
+            : new ArrowFileWriter(
+                root,
+                provider,
+                channel,
+                new HashMap<>(),
+                IpcOption.DEFAULT,
+                CommonsCompressionFactory.INSTANCE,
+                codecType,
+                Optional.of(7))) {
       writer.start();
       writer.writeBatch();
       writer.end();
@@ -108,7 +124,8 @@ public class TestArrowReaderWriterWithCompression {
   }
 
   private void createAndWriteArrowStream(
-      DictionaryProvider provider, CompressionUtil.CodecType codecType) throws IOException {
+      DictionaryProvider provider, CompressionUtil.CodecType codecType, boolean useIpcOption)
+      throws IOException {
     List<Field> fields = new ArrayList<>();
     fields.add(new Field("col", FieldType.notNullable(new ArrowType.Utf8()), new ArrayList<>()));
     root = VectorSchemaRoot.create(new Schema(fields), allocator);
@@ -117,15 +134,19 @@ public class TestArrowReaderWriterWithCompression {
     GenerateSampleData.generateTestData(root.getVector(0), rowCount);
     root.setRowCount(rowCount);
 
-    try (final ArrowStreamWriter writer =
-        new ArrowStreamWriter(
-            root,
-            provider,
-            Channels.newChannel(out),
-            IpcOption.DEFAULT,
-            CommonsCompressionFactory.INSTANCE,
-            codecType,
-            Optional.of(7))) {
+    WritableByteChannel channel = Channels.newChannel(out);
+    try (ArrowStreamWriter writer =
+        useIpcOption
+            ? new ArrowStreamWriter(
+                root, provider, channel, IpcOption.DEFAULT.withCompression(codecType))
+            : new ArrowStreamWriter(
+                root,
+                provider,
+                channel,
+                IpcOption.DEFAULT,
+                CommonsCompressionFactory.INSTANCE,
+                codecType,
+                Optional.of(7))) {
       writer.start();
       writer.writeBatch();
       writer.end();
@@ -144,9 +165,10 @@ public class TestArrowReaderWriterWithCompression {
         new DictionaryEncoding(/* id= */ 1L, /* ordered= */ false, /* indexType= */ null));
   }
 
-  @Test
-  public void testArrowFileZstdRoundTrip() throws Exception {
-    createAndWriteArrowFile(null, CompressionUtil.CodecType.ZSTD);
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testArrowFileZstdRoundTrip(boolean useIpcOption) throws Exception {
+    createAndWriteArrowFile(null, CompressionUtil.CodecType.ZSTD, useIpcOption);
     // with compression
     try (ArrowFileReader reader =
         new ArrowFileReader(
@@ -172,9 +194,10 @@ public class TestArrowReaderWriterWithCompression {
     }
   }
 
-  @Test
-  public void testArrowStreamZstdRoundTrip() throws Exception {
-    createAndWriteArrowStream(null, CompressionUtil.CodecType.ZSTD);
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testArrowStreamZstdRoundTrip(boolean useIpcOption) throws Exception {
+    createAndWriteArrowStream(null, CompressionUtil.CodecType.ZSTD, useIpcOption);
     // with compression
     try (ArrowStreamReader reader =
         new ArrowStreamReader(
@@ -209,7 +232,7 @@ public class TestArrowReaderWriterWithCompression {
         new DictionaryProvider.MapDictionaryProvider();
     provider.put(dictionary);
 
-    createAndWriteArrowFile(provider, CompressionUtil.CodecType.ZSTD);
+    createAndWriteArrowFile(provider, CompressionUtil.CodecType.ZSTD, false);
 
     // with compression
     try (ArrowFileReader reader =
@@ -248,7 +271,7 @@ public class TestArrowReaderWriterWithCompression {
         new DictionaryProvider.MapDictionaryProvider();
     provider.put(dictionary);
 
-    createAndWriteArrowStream(provider, CompressionUtil.CodecType.ZSTD);
+    createAndWriteArrowStream(provider, CompressionUtil.CodecType.ZSTD, false);
 
     // with compression
     try (ArrowStreamReader reader =
@@ -272,6 +295,45 @@ public class TestArrowReaderWriterWithCompression {
           exception.getMessage());
     }
     dictionaryVector.close();
+  }
+
+  @ParameterizedTest
+  @EnumSource(
+      value = CompressionUtil.CodecType.class,
+      names = {"ZSTD", "LZ4_FRAME"})
+  public void testUnloadAndSendCompressedBatch(CompressionUtil.CodecType codecType)
+      throws IOException {
+    IntVector values = new IntVector("value", allocator);
+    root = VectorSchemaRoot.of(values);
+    int rows = 1024;
+    values.allocateNew(rows);
+    for (int i = 0; i < rows; i++) {
+      values.set(i, i % 4);
+    }
+    root.setRowCount(rows);
+
+    IpcOption option = IpcOption.DEFAULT.withCompression(codecType);
+    try (ArrowRecordBatch plain = new VectorUnloader(root, IpcOption.DEFAULT).getRecordBatch();
+        ArrowRecordBatch encoded = new VectorUnloader(root, option).getRecordBatch();
+        WriteChannel wire = new WriteChannel(Channels.newChannel(out))) {
+      assertEquals(NoCompressionCodec.COMPRESSION_TYPE, plain.getBodyCompression().getCodec());
+      assertEquals(codecType.getType(), encoded.getBodyCompression().getCodec());
+      assertTrue(encoded.computeBodyLength() < plain.computeBodyLength());
+
+      MessageSerializer.serialize(wire, encoded);
+      try (ReadChannel in =
+              new ReadChannel(new ByteArrayReadableSeekableByteChannel(out.toByteArray()));
+          ArrowRecordBatch received = MessageSerializer.deserializeRecordBatch(in, allocator);
+          VectorSchemaRoot decoded = VectorSchemaRoot.create(root.getSchema(), allocator)) {
+        assertEquals(codecType.getType(), received.getBodyCompression().getCodec());
+        for (int i = 0; i < encoded.getBuffers().size(); i++) {
+          assertEquals(
+              encoded.getBuffers().get(i).nioBuffer(), received.getBuffers().get(i).nioBuffer());
+        }
+        new VectorLoader(decoded).load(received);
+        assertTrue(root.equals(decoded));
+      }
+    }
   }
 
   public static void setVector(VarCharVector vector, byte[]... values) {

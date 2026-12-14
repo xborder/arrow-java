@@ -16,9 +16,13 @@
  */
 package org.apache.arrow.vector.ipc.message;
 
+import java.util.Objects;
+import org.apache.arrow.vector.compression.CompressionCodec;
+import org.apache.arrow.vector.compression.CompressionUtil.CodecType;
+import org.apache.arrow.vector.compression.NoCompressionCodec;
 import org.apache.arrow.vector.types.MetadataVersion;
 
-/** IPC options, now only use for write. */
+/** Options for writing Arrow IPC data. */
 public class IpcOption {
 
   // Write the pre-0.15.0 encapsulated IPC message format
@@ -28,13 +32,37 @@ public class IpcOption {
   // The metadata version. Defaults to V5.
   public final MetadataVersion metadataVersion;
 
+  private final CodecType codecType;
+
   public IpcOption() {
     this(false, MetadataVersion.DEFAULT);
   }
 
   public IpcOption(boolean writeLegacyIpcFormat, MetadataVersion metadataVersion) {
+    this(writeLegacyIpcFormat, metadataVersion, CodecType.NO_COMPRESSION);
+  }
+
+  private IpcOption(
+      boolean writeLegacyIpcFormat, MetadataVersion metadataVersion, CodecType codecType) {
     this.write_legacy_ipc_format = writeLegacyIpcFormat;
     this.metadataVersion = metadataVersion;
+    this.codecType = Objects.requireNonNull(codecType, "codecType");
+  }
+
+  /**
+   * Returns a copy that uses the given codec when unloading vectors into a record batch. A writer
+   * with an explicit codec argument uses that argument. A serializer writes the buffers of an
+   * existing batch as stored.
+   */
+  public IpcOption withCompression(CodecType codecType) {
+    return new IpcOption(write_legacy_ipc_format, metadataVersion, codecType);
+  }
+
+  /** Gets a codec for a new unloader or writer using the installed codec providers. */
+  public CompressionCodec createCompressionCodec() {
+    return codecType == CodecType.NO_COMPRESSION
+        ? NoCompressionCodec.INSTANCE
+        : CompressionCodec.Factory.INSTANCE.createCodec(codecType);
   }
 
   public static final IpcOption DEFAULT = new IpcOption();
