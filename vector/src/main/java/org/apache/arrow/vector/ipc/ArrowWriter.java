@@ -29,7 +29,6 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
-import org.apache.arrow.vector.compression.NoCompressionCodec;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.message.ArrowBlock;
@@ -57,9 +56,6 @@ public abstract class ArrowWriter implements AutoCloseable {
   private final DictionaryProvider dictionaryProvider;
   private final Set<Long> dictionaryIdsUsed = new HashSet<>();
 
-  private final CompressionCodec.Factory compressionFactory;
-  private final CompressionUtil.CodecType codecType;
-  private final Optional<Integer> compressionLevel;
   private boolean started = false;
   private boolean ended = false;
 
@@ -77,14 +73,7 @@ public abstract class ArrowWriter implements AutoCloseable {
       DictionaryProvider provider,
       WritableByteChannel out,
       IpcOption option) {
-    this(
-        root,
-        provider,
-        out,
-        option,
-        NoCompressionCodec.Factory.INSTANCE,
-        CompressionUtil.CodecType.NO_COMPRESSION,
-        Optional.empty());
+    this(root, provider, out, option, option.createCompressionCodec());
   }
 
   /**
@@ -95,7 +84,7 @@ public abstract class ArrowWriter implements AutoCloseable {
    * @param out the output where to write
    * @param option IPC write options
    * @param compressionFactory Compression codec factory
-   * @param codecType Compression codec
+   * @param codecType Compression codec to use in place of the codec in {@code option}
    * @param compressionLevel Compression level
    */
   protected ArrowWriter(
@@ -106,17 +95,26 @@ public abstract class ArrowWriter implements AutoCloseable {
       CompressionCodec.Factory compressionFactory,
       CompressionUtil.CodecType codecType,
       Optional<Integer> compressionLevel) {
+    this(
+        root,
+        provider,
+        out,
+        option,
+        compressionLevel.isPresent()
+            ? compressionFactory.createCodec(codecType, compressionLevel.get())
+            : compressionFactory.createCodec(codecType));
+  }
+
+  private ArrowWriter(
+      VectorSchemaRoot root,
+      DictionaryProvider provider,
+      WritableByteChannel out,
+      IpcOption option,
+      CompressionCodec codec) {
     this.out = new WriteChannel(out);
     this.option = option;
     this.dictionaryProvider = provider;
-
-    this.compressionFactory = compressionFactory;
-    this.codecType = codecType;
-    this.compressionLevel = compressionLevel;
-    this.codec =
-        this.compressionLevel.isPresent()
-            ? this.compressionFactory.createCodec(this.codecType, this.compressionLevel.get())
-            : this.compressionFactory.createCodec(this.codecType);
+    this.codec = codec;
     this.unloader =
         new VectorUnloader(root, /*includeNullCount*/ true, codec, /*alignBuffers*/ true);
 

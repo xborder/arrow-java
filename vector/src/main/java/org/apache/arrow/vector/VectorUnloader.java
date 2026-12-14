@@ -29,6 +29,7 @@ import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.compression.NoCompressionCodec;
 import org.apache.arrow.vector.ipc.message.ArrowFieldNode;
 import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
+import org.apache.arrow.vector.ipc.message.IpcOption;
 import org.apache.arrow.vector.util.TransferPair;
 
 /**
@@ -44,6 +45,11 @@ public class VectorUnloader {
   /** Constructs a new instance of the given set of vectors. */
   public VectorUnloader(VectorSchemaRoot root) {
     this(root, true, NoCompressionCodec.INSTANCE, true);
+  }
+
+  /** Uses the IPC compression option when {@link #getRecordBatch()} builds a batch. */
+  public VectorUnloader(VectorSchemaRoot root, IpcOption option) {
+    this(root, true, option.createCompressionCodec(), true);
   }
 
   /**

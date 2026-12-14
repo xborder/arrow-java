@@ -200,3 +200,28 @@ number of record batches in the file, and can read any at random
       reader.loadRecordBatch(block);
       VectorSchemaRoot readBatch = reader.getVectorSchemaRoot();
     }
+
+Compressing a record batch
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+Select a codec before you create the batch. The call to ``getRecordBatch()``
+compresses the buffers and records the codec in the batch metadata. To use the
+built-in ZSTD or LZ4 frame codec, include ``arrow-compression`` at run time on
+the writer and the reader.
+
+.. code-block:: Java
+
+    IpcOption options = IpcOption.DEFAULT.withCompression(CompressionUtil.CodecType.ZSTD);
+    VectorUnloader unloader = new VectorUnloader(root, options);
+    try (ArrowRecordBatch batch = unloader.getRecordBatch();
+         WriteChannel out = new WriteChannel(channel)) {
+      MessageSerializer.serialize(out, batch);
+    }
+
+Here, ``channel`` is a Java ``WritableByteChannel``. The serializer writes one
+IPC record batch message with the buffers as stored. You can keep the batch
+open and write it to another channel. Give each reader the matching schema
+and any dictionaries that the batch uses.
+
+To write a complete IPC stream or file, pass ``options`` to the constructor of
+``ArrowStreamWriter`` or ``ArrowFileWriter``. The writer applies the codec in
+``writeBatch()``. The default option writes plain batches.
